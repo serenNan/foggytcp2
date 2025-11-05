@@ -45,12 +45,10 @@ void on_recv_pkt(foggy_socket_t *sock, uint8_t *pkt) {
       uint32_t ack = get_ack(hdr);
       printf("Receive ACK %d\n", ack);
 
-      // if (get_payload_len(pkt) == 0) handle_congestion_window(sock, pkt);
       sock->window.advertised_window = get_advertised_window(hdr);
 
-      if (after(ack, sock->window.last_ack_received)) {
-        sock->window.last_ack_received = ack;
-      }
+      // Handle congestion control based on ACK
+      handle_ack(sock, ack);
     }
 
     // Fallthrough.
@@ -119,10 +117,24 @@ void send_pkts(foggy_socket_t *sock, uint8_t *data, int buf_len) {
 
 void add_receive_window(foggy_socket_t *sock, uint8_t *pkt) {
   foggy_tcp_header_t *hdr = (foggy_tcp_header_t *)pkt;
+  uint32_t seq = get_seq(hdr);
 
-  // Stop-and-wait implementation
-  // Insert the packet into the first place of receive window
-  receive_window_slot_t *cur_slot = &(sock->receive_window[0]);
+  // If this packet is before the next expected sequence, discard (duplicate)
+  if (before(seq, sock->window.next_seq_expected)) {
+    return;
+  }
+
+  // Calculate the slot index based on sequence number
+  uint32_t offset = seq - sock->window.next_seq_expected;
+  uint32_t slot_index = offset / MSS;
+
+  // If the packet is beyond our window size, discard it
+  if (slot_index >= RECEIVE_WINDOW_SLOT_SIZE) {
+    return;
+  }
+
+  // Store the packet in the appropriate slot
+  receive_window_slot_t *cur_slot = &(sock->receive_window[slot_index]);
   if (cur_slot->is_used == 0) {
     cur_slot->is_used = 1;
     cur_slot->msg = (uint8_t*) malloc(get_plen(hdr));
@@ -131,46 +143,80 @@ void add_receive_window(foggy_socket_t *sock, uint8_t *pkt) {
 }
 
 void process_receive_window(foggy_socket_t *sock) {
-  // Stop-and-wait implementation.
-  // Only process the first packet in the window.
-  receive_window_slot_t *cur_slot = &(sock->receive_window[0]);
-  if (cur_slot->is_used != 0) {
+  // Process consecutive packets starting from the first slot
+  while (1) {
+    receive_window_slot_t *cur_slot = &(sock->receive_window[0]);
+
+    if (cur_slot->is_used == 0) break;
+
     foggy_tcp_header_t *hdr = (foggy_tcp_header_t *)cur_slot->msg;
-    // Discard unexpected packet
-    if (get_seq(hdr) != sock->window.next_seq_expected) return;
-    // Update next seq number expected
+
+    // Check if this is the expected packet
+    if (get_seq(hdr) != sock->window.next_seq_expected) break;
+
+    // Process the packet
     uint16_t payload_len = get_payload_len(cur_slot->msg);
     sock->window.next_seq_expected += payload_len;
+
     // Copy to received_buf
     sock->received_buf = (uint8_t*)
         realloc(sock->received_buf, sock->received_len + payload_len);
     memcpy(sock->received_buf + sock->received_len, get_payload(cur_slot->msg),
            payload_len);
     sock->received_len += payload_len;
-    // Free the slot
+
+    // Free the current slot
     cur_slot->is_used = 0;
     free(cur_slot->msg);
     cur_slot->msg = NULL;
+
+    // Shift all slots forward
+    for (int i = 1; i < RECEIVE_WINDOW_SLOT_SIZE; i++) {
+      sock->receive_window[i - 1] = sock->receive_window[i];
+    }
+
+    // Clear the last slot
+    sock->receive_window[RECEIVE_WINDOW_SLOT_SIZE - 1].is_used = 0;
+    sock->receive_window[RECEIVE_WINDOW_SLOT_SIZE - 1].msg = NULL;
   }
 }
 
 void transmit_send_window(foggy_socket_t *sock) {
   if (sock->send_window.empty()) return;
 
-  // An stop-and-wait implementation. 
-  // For the first slot:
-  // If it has not been sent, send it.
-  // If it has been sent but not ACKed, skip.
-  send_window_slot_t& slot = sock->send_window.front();
-  foggy_tcp_header_t *hdr = (foggy_tcp_header_t *)slot.msg;
-  if (slot.is_sent){
-    return;
-  } else {
-    debug_printf("Sending packet %d %d\n", get_seq(hdr),
-                   get_seq(hdr) + get_payload_len(slot.msg));
-    slot.is_sent = 1;
-    sendto(sock->socket, slot.msg, get_plen(hdr), 0,
+  // Calculate effective window size: min(CWND, RWND)
+  uint32_t effective_window = MIN(sock->window.congestion_window,
+                                   sock->window.advertised_window);
+
+  // Calculate how many bytes are currently in flight
+  uint32_t bytes_in_flight = 0;
+  for (auto& slot : sock->send_window) {
+    if (slot.is_sent) {
+      foggy_tcp_header_t *hdr = (foggy_tcp_header_t *)slot.msg;
+      if (!has_been_acked(sock, get_seq(hdr))) {
+        bytes_in_flight += get_payload_len(slot.msg);
+      }
+    }
+  }
+
+  // Send packets while window allows
+  for (auto& slot : sock->send_window) {
+    if (slot.is_sent) continue;
+
+    foggy_tcp_header_t *hdr = (foggy_tcp_header_t *)slot.msg;
+    uint16_t payload_len = get_payload_len(slot.msg);
+
+    // Check if we can send this packet within the window
+    if (bytes_in_flight + payload_len <= effective_window) {
+      debug_printf("Sending packet %d %d\n", get_seq(hdr),
+                   get_seq(hdr) + payload_len);
+      slot.is_sent = 1;
+      sendto(sock->socket, slot.msg, get_plen(hdr), 0,
             (struct sockaddr *)&(sock->conn), sizeof(sock->conn));
+      bytes_in_flight += payload_len;
+    } else {
+      break;  // Window is full
+    }
   }
 }
 
@@ -190,5 +236,65 @@ void receive_send_window(foggy_socket_t *sock) {
     }
     sock->send_window.pop_front();
     free(slot.msg);
+  }
+}
+
+void handle_ack(foggy_socket_t *sock, uint32_t ack) {
+  // Check for duplicate ACKs
+  if (ack == sock->window.last_ack_received) {
+    sock->window.dup_ack_count++;
+    debug_printf("Duplicate ACK count: %d\n", sock->window.dup_ack_count);
+
+    // Fast Retransmit: retransmit after 3 duplicate ACKs
+    if (sock->window.dup_ack_count == 3) {
+      debug_printf("Fast retransmit triggered\n");
+
+      // Enter Fast Recovery
+      sock->window.ssthresh = MAX(sock->window.congestion_window / 2, MSS);
+      sock->window.congestion_window = sock->window.ssthresh + 3 * MSS;
+      sock->window.reno_state = RENO_FAST_RECOVERY;
+
+      // Retransmit the first unacknowledged packet
+      for (auto& slot : sock->send_window) {
+        foggy_tcp_header_t *hdr = (foggy_tcp_header_t *)slot.msg;
+        if (!has_been_acked(sock, get_seq(hdr))) {
+          debug_printf("Retransmitting packet %d\n", get_seq(hdr));
+          // Immediately retransmit the packet
+          sendto(sock->socket, slot.msg, get_plen(hdr), 0,
+                (struct sockaddr *)&(sock->conn), sizeof(sock->conn));
+          break;
+        }
+      }
+    } else if (sock->window.reno_state == RENO_FAST_RECOVERY && sock->window.dup_ack_count > 3) {
+      // Inflate congestion window during fast recovery
+      sock->window.congestion_window += MSS;
+    }
+  } else if (after(ack, sock->window.last_ack_received)) {
+    // New ACK received
+    sock->window.dup_ack_count = 0;
+
+    if (sock->window.reno_state == RENO_FAST_RECOVERY) {
+      // Exit Fast Recovery
+      sock->window.congestion_window = sock->window.ssthresh;
+      sock->window.reno_state = RENO_CONGESTION_AVOIDANCE;
+      debug_printf("Exiting Fast Recovery, CWND: %d\n", sock->window.congestion_window);
+    } else if (sock->window.reno_state == RENO_SLOW_START) {
+      // Slow Start: increase CWND by 1 MSS for each ACK
+      sock->window.congestion_window += MSS;
+      debug_printf("Slow Start, CWND: %d\n", sock->window.congestion_window);
+
+      // Transition to Congestion Avoidance when CWND >= SSTHRESH
+      if (sock->window.congestion_window >= sock->window.ssthresh) {
+        sock->window.reno_state = RENO_CONGESTION_AVOIDANCE;
+        debug_printf("Entering Congestion Avoidance\n");
+      }
+    } else if (sock->window.reno_state == RENO_CONGESTION_AVOIDANCE) {
+      // Congestion Avoidance: increase CWND by (MSS * MSS) / CWND per ACK
+      // This achieves approximately 1 MSS increase per RTT
+      sock->window.congestion_window += (MSS * MSS) / sock->window.congestion_window;
+      debug_printf("Congestion Avoidance, CWND: %d\n", sock->window.congestion_window);
+    }
+
+    sock->window.last_ack_received = ack;
   }
 }
